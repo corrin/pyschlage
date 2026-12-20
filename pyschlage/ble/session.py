@@ -206,7 +206,7 @@ class Session:
         self._cipher = crypto.RecordCipher(session_key, session_id)
         await self.call(uweave.authorize_cat(cat_bytes, auth_mode))
 
-    async def call(self, record: bytes) -> Any:
+    async def call(self, record: bytes, *, request_id: int | None = None) -> Any:
         """Sends a record and returns the payload of the lock's reply.
 
         Every trait reply nests its payload one level inside the envelope's
@@ -221,18 +221,19 @@ class Session:
         read, goes through :meth:`read_lock_state` instead.
 
         :param record: The plaintext CBOR record to send.
+        :param request_id: Expected echoed ID when matching an ownership reply.
         :type record: bytes
         :raise pyschlage.exceptions.BleSessionError: When the session is not
             open.
         :raise pyschlage.exceptions.UWeaveError: When the lock reports a
             failure.
         """
-        result = await self._exchange(record)
+        result = await self._exchange(record, request_id=request_id)
         if isinstance(result, dict) and uweave.RESULT in result:
             return result[uweave.RESULT]
         return result
 
-    async def _exchange(self, record: bytes) -> Any:
+    async def _exchange(self, record: bytes, *, request_id: int | None = None) -> Any:
         """Sends a record and returns the result of the reply's envelope.
 
         This is :meth:`call` without the unwrap, for the one reply whose
@@ -243,7 +244,7 @@ class Session:
             raise BleSessionError("the session is not open")
         await self._channel.write(self._cipher.encrypt(record))
         reply = self._cipher.decrypt(await self._channel.read())
-        return uweave.decode_response(reply)
+        return uweave.decode_response(reply, request_id=request_id)
 
     async def read_lock_state(self) -> Any:
         """Reads the lock's current state.

@@ -1,8 +1,8 @@
 """Bluetooth LE support for Schlage locks.
 
 The locks speak Google's uWeave: CBOR-encoded RPC records over two GATT
-characteristics, inside an AES-EAX session authorized by macaroons the cloud
-service issues. ``PROTOCOL.md`` documents what is known of it.
+characteristics, inside an AES-EAX session authorized by macaroons issued by
+the cloud service or obtained during local pairing. ``PROTOCOL.md`` documents what is known of it.
 
 This package needs the ``ble`` extra::
 
@@ -13,10 +13,10 @@ the whole protocol: discovery, the handshake, an authorized session, trait and
 settings reads, the lock-state read, locking and unlocking the bolt, and
 writing a setting and putting it back.
 
-Two paths have never run against hardware. Minting a fresh CAT has not,
-because both locks left the flag asking for one clear on every attempt. And
-access codes, logs and commissioning are not implemented at all, their
-parameters never having been established.
+Minting a fresh CAT has not been tested on hardware,
+because both locks left the flag asking for one clear on every attempt.
+Access codes and logs are not implemented. Account-free commissioning of a
+Sense BE479 has yet to be verified on hardware.
 
 ``scripts/ble_probe.py`` in the repository walks the whole protocol a stage at
 a time against a real lock, and is read-only unless asked otherwise.
@@ -59,6 +59,7 @@ from .backend import (
     find_lock,
     matches,
 )
+from .commissioning import Pairing, commission
 from .session import Session
 from .uweave import AuthMode
 
@@ -66,9 +67,11 @@ __all__ = (
     "AuthMode",
     "BleBackend",
     "GattChannel",
+    "Pairing",
     "Session",
     "advertised_mac",
     "advertised_name",
+    "commission",
     "connect",
     "discover",
     "find_lock",

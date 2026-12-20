@@ -232,6 +232,42 @@ lock's ``SAT`` and ``CAT`` tokens, which come from the cloud service as hex.
     ) as ble:
         locked = await ble.set_locked(lock, True)
 
+Local pairing on a Sense BE479
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:func:`pyschlage.ble.commission` takes a factory for fresh, started
+:class:`pyschlage.ble.GattChannel` contexts. No Schlage account is needed.
+Persist each :class:`pyschlage.ble.Pairing` privately and atomically, keyed
+by lock. Load the latest checkpoint before deciding whether to pair.
+
+.. code-block:: python
+
+    from pyschlage.ble import commission
+
+    saved = await load()
+    if saved is None:
+        owner = await commission(connect, save, programming_code=code)
+    elif saved.stage == "ready":
+        owner = saved
+    elif saved.stage == "paired":
+        owner = await commission(connect, save, saved=saved)
+    else:
+        raise RuntimeError("Ownership change has an unknown outcome")
+
+A ``paired`` checkpoint resumes at ownership claim. Use a ``ready`` checkpoint
+with ``Session.open(owner.sat, owner.cat, auth_mode=AuthMode.PAIRING)`` on a new
+session. A ``pairing`` or ``claiming`` checkpoint means that
+the previous operation may have reached the lock. The library will not
+repeat it. The programming code is never part of a checkpoint.
+
+.. autofunction:: pyschlage.ble.commission
+
+.. autoclass:: pyschlage.ble.Pairing
+   :members:
+
+Bluetooth connection and session API
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 .. autofunction:: pyschlage.ble.connect
 
 .. autoclass:: pyschlage.ble.AuthMode

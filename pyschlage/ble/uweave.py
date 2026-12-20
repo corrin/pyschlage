@@ -296,20 +296,23 @@ def encode_request(api_id: int, method_id: int, params: Any = None) -> bytes:
     return cbor2.dumps(record)
 
 
-def decode_response(record: bytes) -> Any:
+def decode_response(record: bytes, *, request_id: int | None = None) -> Any:
     """Decodes a response record and returns its result.
 
     A trait read nests its payload one level deeper, under another
     :data:`RESULT` key; a lock-state report is the result itself. The caller
     knows which it asked for.
 
-    :param record: The decoded, decrypted CBOR record.
+    :param record: The CBOR response record.
+    :param request_id: Expected echoed request ID for commissioning.
     :type record: bytes
     :raise pyschlage.exceptions.UWeaveError: When the lock reports a failure.
     """
     response = cbor2.loads(record)
     if not isinstance(response, dict):
         raise UWeaveError(f"response is not a map: {type(response).__name__}")
+    if request_id is not None and response.get(METHOD_ID) != request_id:
+        raise UWeaveError("unexpected response ID")
     if ERROR in response:
         error = response[ERROR]
         code = error.get(ERROR_CODE) if isinstance(error, dict) else None

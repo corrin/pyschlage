@@ -50,6 +50,12 @@ class TestDecodeResponse:
         record = cbor2.dumps({1: 6, 2: 1, 17: {0: 1, 21: 95}})
         assert uweave.decode_response(record) == {0: 1, 21: 95}
 
+    def test_matches_the_expected_request_id(self) -> None:
+        record = cbor2.dumps({1: 6, 2: 1, 17: {0: 1, 21: 95}})
+        assert uweave.decode_response(record, request_id=1) == {0: 1, 21: 95}
+        with pytest.raises(UWeaveError, match="unexpected response ID"):
+            uweave.decode_response(record, request_id=2)
+
     def test_leaves_a_trait_payload_nested(self) -> None:
         # A trait read nests its payload under a second result key; unwrapping
         # it is the caller's business, since a lock-state report does not.
