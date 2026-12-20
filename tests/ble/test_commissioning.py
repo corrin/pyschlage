@@ -5,11 +5,23 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, nullcontext
-from unittest.mock import AsyncMock, Mock
+import struct
+from unittest.mock import AsyncMock, Mock, call, patch
 
+import cbor2
+from Crypto.PublicKey import ECC
 import pytest
 
-from pyschlage.ble import Pairing, commission, commissioning
+from pyschlage.ble import (
+    AuthMode,
+    Pairing,
+    Session,
+    commission,
+    commissioning,
+    crypto,
+    framing,
+    uweave,
+)
 from pyschlage.ble.session import RecordChannel
 from pyschlage.exceptions import BleSessionError
 
@@ -139,3 +151,149 @@ def test_invalid_challenge_identifier(identifier: object) -> None:
 def test_invalid_challenge_peer(peer: object) -> None:
     with pytest.raises(BleSessionError, match="invalid pairing challenge"):
         commissioning._validate_challenge(-1, peer)
+
+
+def test_confirmation_preserves_signed_id() -> None:
+    # Reuse a public curve point as local input to the outbound builder.
+    params, key = commissioning._confirmation(commissioning._M, "000001", -1)
+    assert params[0] == -1
+    assert len(params[1]) == 56
+    assert len(params[2]) > crypto.MAC_LEN
+    assert len(key) == crypto.SESSION_KEY_LEN
+
+
+def test_invalid_derived_point() -> None:
+    with (
+        patch.object(ECC.EccPoint, "is_point_at_infinity", side_effect=[False, True]),
+        pytest.raises(BleSessionError, match="invalid pairing point"),
+    ):
+        commissioning._confirmation(commissioning._M, "000001", 1)
+
+
+async def test_request_checks_result_and_id() -> None:
+    channel = AsyncMock(spec=RecordChannel)
+    with patch.object(uweave, "decode_response", return_value={}) as decode:
+        assert await commissioning._request(channel, 2, 1, {}) == {}
+        decode.assert_called_once_with(channel.read.return_value, request_id=1)
+        channel.write.assert_awaited_once_with(uweave.encode_request(2, 1, {}))
+        decode.return_value = None
+        with pytest.raises(BleSessionError, match="unexpected pairing response"):
+            await commissioning._request(channel, 2, 1, {})
+
+
+async def test_pairing_refuses_invalid_header() -> None:
+    channel = AsyncMock(spec=RecordChannel)
+    channel.read.return_value = b""
+    save = AsyncMock()
+    with pytest.raises(BleSessionError, match="connection response"):
+        await commissioning._pair(channel, "000001", save)
+    channel.write.assert_not_awaited()
+    save.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_pairing_checkpoint_precedes_confirm(fail: bool) -> None:
+    channel = AsyncMock(spec=RecordChannel)
+    channel.read.return_value = struct.pack(">HH", 1, framing.PACKET_SIZE)
+    save = AsyncMock(side_effect=OSError if fail else None)
+
+    async def confirm(*args: object) -> None:
+        save.assert_awaited_once_with(Pairing("pairing"))
+        raise TimeoutError
+
+    with (
+        patch.object(commissioning, "_request", return_value={0: -1, 1: bytes(56)}),
+        patch.object(commissioning, "_confirmation", return_value=({}, b"")) as build,
+        patch.object(commissioning, "_confirm", side_effect=confirm) as send,
+        pytest.raises(OSError if fail else TimeoutError),
+    ):
+        await commissioning._pair(channel, "000001", save)
+    build.assert_called_once_with(bytes(56), "000001", -1)
+    assert send.await_count == (0 if fail else 1)
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        None,
+        [],
+        {},
+        {0: b"", 1: b""},
+        {0: cbor2.dumps(crypto.Macaroon([], b"").encode()), 1: b""},
+    ],
+)
+async def test_invalid_credentials_never_saved(tokens: object) -> None:
+    save = AsyncMock()
+    payload = b"" if tokens is None else bytes(crypto.MAC_LEN + 1)
+    with (
+        patch.object(commissioning, "_request", return_value={0: payload}),
+        patch.object(commissioning.AES, "new") as cipher,
+        pytest.raises(BleSessionError, match="pairing credentials"),
+    ):
+        cipher.return_value.decrypt_and_verify.return_value = cbor2.dumps(tokens)
+        await commissioning._confirm(AsyncMock(), {}, b"", save)
+    save.assert_not_awaited()
+
+
+async def test_confirm_persists_distinct_token_roles() -> None:
+    cat, sat = [
+        cbor2.dumps(crypto.Macaroon([], bytes([i]) * crypto.TAG_LEN).encode())
+        for i in (1, 2)
+    ]
+    save = AsyncMock()
+    with (
+        patch.object(
+            commissioning, "_request", return_value={0: bytes(crypto.MAC_LEN + 1)}
+        ),
+        patch.object(commissioning.AES, "new") as cipher,
+    ):
+        cipher.return_value.decrypt_and_verify.return_value = cbor2.dumps(
+            {0: cat, 1: sat}
+        )
+        result = await commissioning._confirm(AsyncMock(), {}, b"", save)
+    assert result == Pairing("paired", sat.hex(), cat.hex())
+    save.assert_awaited_once_with(result)
+
+
+@pytest.mark.parametrize(
+    "token,confirmation", [(b"", {}), (bytes(513), {}), (b"x", None)]
+)
+async def test_claim_requires_token_and_confirmation(
+    token: bytes, confirmation: object
+) -> None:
+    session = AsyncMock(spec=Session)
+    session.call.side_effect = [{0: token}, confirmation]
+    save = AsyncMock()
+    with pytest.raises(BleSessionError, match="missing ownership"):
+        await commissioning._claim(session, Pairing("paired"), save)
+    save.assert_not_awaited()
+    assert session.call.await_count == (2 if confirmation is None else 1)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_resume_claim_save_order(fail: bool) -> None:
+    paired = Pairing("paired", "00", "01")
+    save = AsyncMock(side_effect=OSError if fail else None)
+    with patch.object(commissioning, "Session", autospec=True) as factory:
+        session = factory.return_value
+        session.attach_mock(save, "save")
+        session.call.side_effect = [{0: b"x"}, {}]
+        connect = Mock(return_value=nullcontext(AsyncMock(spec=RecordChannel)))
+        expected = [
+            call.open(paired.sat, paired.cat, auth_mode=AuthMode.PAIRING),
+            call.save(Pairing("claiming", paired.sat, paired.cat)),
+        ]
+        if fail:
+            with pytest.raises(OSError):
+                await commission(connect, save, saved=paired)
+        else:
+            result = await commission(connect, save, saved=paired)
+            assert result == Pairing("ready", paired.sat, paired.cat)
+            expected.extend(
+                [
+                    call.call(uweave.encode_request(24, 4), request_id=4),
+                    call.call(uweave.encode_request(25, 5, {0: b"x"}), request_id=5),
+                    call.save(result),
+                ]
+            )
+        assert session.mock_calls == expected
