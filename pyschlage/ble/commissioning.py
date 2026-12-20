@@ -1,7 +1,29 @@
-"""Account-free commissioning of a Schlage Sense BE479.
+"""Account-free commissioning of a Schlage Sense BE479."""
 
-The P-224 exchange follows schlage-uweave (see LICENSE.schlage-ble).
-"""
+# The pairing exchange is adapted from https://github.com/huguesb/schlage-uweave
+# through https://github.com/corrin/schlage-ble.
+#
+# MIT License
+#
+# Copyright (c) 2026 Hugues Bruant <hugues@betakappaphi.com>
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 
 from __future__ import annotations
 
@@ -186,7 +208,12 @@ async def commission(
     :param programming_code: Six digits for an unpaired lock only.
     :param saved: Latest checkpoint for this lock. Serialize calls per lock.
     :return: Local credentials after ownership confirmation.
-    :raise BleSessionError: An interrupted change has an unknown outcome.
+    :raise ValueError: The programming code is missing, invalid or supplied
+        with a saved checkpoint.
+    :raise BleSessionError: The checkpoint cannot be resumed or the session
+        could not be established.
+    :raise UWeaveError: The lock reported an error or the reply was invalid.
+        A reported error code is available as ``exc.code``.
     """
     if saved is None:
         if programming_code is None or not re.fullmatch("[0-9]{6}", programming_code):

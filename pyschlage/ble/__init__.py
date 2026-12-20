@@ -2,7 +2,8 @@
 
 The locks speak Google's uWeave: CBOR-encoded RPC records over two GATT
 characteristics, inside an AES-EAX session authorized by macaroons issued by
-the cloud service or obtained during local pairing. ``PROTOCOL.md`` documents what is known of it.
+the cloud service or obtained during local pairing. See ``PROTOCOL.md`` for
+the wire format.
 
 This package needs the ``ble`` extra::
 

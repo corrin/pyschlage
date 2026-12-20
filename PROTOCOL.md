@@ -834,8 +834,8 @@ uWeave error codes (`bluetooth/operations/support/UWeaveError`).
 
 The app bundles `com.google.android.apps.weave.gcd.security` (SPAKE2 over
 P-224, HMAC-SHA256, SHA-256), used for the initial out-of-box pairing with
-the lock's PIN. Post-pairing operation does not need SPAKE2 — it uses the
-cloud-issued tokens below.
+a programming code. Subsequent sessions use tokens issued by the cloud
+service or, on a locally paired Sense BE479, by the lock.
 
 **Sources.** The app shows which bytes it sends but not always what they
 mean. Two other sources fill that in, and are named wherever they are relied
@@ -844,15 +844,14 @@ on:
 - [libuweave](https://github.com/opticron/libuweave/tree/2e5e385654b74a5f934f93e899e53df0a81602cf),
   a third-party mirror of Google's device-side uWeave stack. It names the
   fields, but Schlage's firmware is not necessarily this version of it: the
-  locks observed here negotiate protocol version 2, which libuweave does not
+  Encode models tested here negotiate protocol version 2, which libuweave does not
   implement.
 - [schlage-uweave](https://github.com/huguesb/schlage-uweave/blob/bc0f676e470fd7a1b999a7e453cb31f18b6763ce/PROTOCOL.md),
   an independent Go implementation tested by its author on a BE459 (Arrive).
-  Nothing attributed to it has been reproduced here.
+  Its pairing exchange was also tested here on a Sense BE479.
 
-**Verified against hardware.** Everything below has been run against a
-BE489WB (Encode, first generation) and a BE499WB2 (Encode Plus, second
-generation): discovery, the handshake, the session cipher, the trait reads,
+**Verified against hardware.** On a BE489WB (Encode, first generation)
+and a BE499WB2 (Encode Plus, second generation), testing covered discovery, the handshake, the session cipher, the trait reads,
 the lock config scalar reads, the lock-state read, a lock and an unlock
 that moved the bolt, and a setting write read back and restored. The
 decisive step is the one that cannot pass by accident — the client computed the tag it expected from
@@ -871,10 +870,18 @@ because the two directions are separately correct here — the write sends
 `ordinal()` while the read side uses `fromValue`, and nothing in a round
 trip would reveal it if either were wrong.
 
-Two paths have never run. **Minting a fresh CAT**: the flag at byte 4 of
-the step 1 reply was `0` on every attempt against both locks, so that
-branch is unexercised. And access codes, logs and commissioning, none of
-which `pyschlage` implements. No model beyond those two has been tried here.
+**Local pairing on a Sense BE479.** Pairing was tested through an ESPHome
+Bluetooth proxy. In the reply to pairing start (API `2`), result key `0`
+held a negative session ID. The same integer was echoed in pairing confirm
+(API `3`). Converting it to an unsigned value would change the CBOR record.
+
+A fresh connection was opened with the tokens issued by the lock. Ownership
+was claimed and confirmed (APIs `24` and `25`). The saved tokens were then
+used to reconnect and read the bolt position.
+
+**Minting a fresh CAT** remains untested. The flag at byte 4 of the step 1
+reply was `0` on every attempt against both Encode models. Access codes and
+logs are not implemented over Bluetooth.
 
 **Reading access codes over Bluetooth is confirmed here on one model, and
 the rest of that trait is dangerous.** Two real records came off a BE499WB2
@@ -1049,15 +1056,17 @@ uint8   flag                      (version 2 only)
 server_random                     (12 random bytes)
 ```
 
-Both locks observed here answered `00 02  00 14  <flag>`, so version 2 with
+Both Encode models answered `00 02  00 14  <flag>`, so version 2 with
 20-byte packets. The app reads `server_random` from `response[5:]` and tests
 the flag, `response[4]`, in `checkNZRV` ("check non-zero random value").
 
 **Check the version before using those offsets.** A version 1 reply has no
 flag, in both libuweave and schlage-uweave, so `server_random` is
 `response[4:]`. Reading one at the version 2 offsets takes the first random
-byte as a flag and leaves an 11-byte random. Which version a BE459 or a BE479
-chooses when offered both is untested.
+byte as a flag and leaves an 11-byte random. On the BE479 the initial
+pairing connection returned a four-byte version 1 header with no nonce.
+When both versions were offered for the authenticated connection, the
+reply was 17 bytes, consistent with version 2.
 
 It follows that a client offering only version 1 might never see the flag,
 and so never need the fresh CAT described below. That is an inference, and
@@ -1198,7 +1207,7 @@ CBOR map {1: 5, 2: 1, 16: {0: 2, 1: 0, 2: <cat_bytes>}}
 
 In libuweave, param `0` is the auth mode (`1` pairing, `2` token), `1` is a
 deprecated role and `2` is the token itself. For tokens a lock issued itself
-when paired locally, schlage-uweave sends mode `1` and leaves out param `1`.
+when paired locally, mode `1` was used and param `1` was omitted on the BE479.
 
 After this the session is usable and operation-specific RPCs follow.
 
@@ -1803,7 +1812,7 @@ the lock advertises it in upper.
 **The app never matches a lock to a cloud device by name.** Its scanner
 only checks that a name is present at all, and the one place that compares
 a name is `isLegacyDevice`, a `contains("LEOPARD")` test for Sense-era
-hardware. Both locks observed did advertise `SCHLAGE` followed by the last
+hardware. Both Encode models advertised `SCHLAGE` followed by the last
 eight hex digits of the serial — upper case, where the cloud reports the
 serial in lower — but nothing in the app relies on that, so treat it as
 observed rather than specified.

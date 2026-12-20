@@ -55,7 +55,7 @@ _CONNECTION_REQUEST_PREAMBLE = struct.pack(
 # The lock's reply opens with the version it chose and its packet size. Under
 # version 2 a flag comes next, then the nonce; under version 1 the nonce
 # follows directly. Version 2 is what a BE489WB and a BE499WB2 chose. Version 1
-# is what schlage-uweave speaks to a BE459, and has not been seen from here.
+# is used for the initial pairing exchange on a Sense BE479.
 #
 # A non-zero flag means the app must mint a fresh CAT bound to that value.
 # Nothing interprets it further: the app tests it against zero and copies it
@@ -159,8 +159,8 @@ class Session:
     ) -> None:
         """Runs the handshake.
 
-        :param sat: The lock's SAT macaroon, as the hex the cloud service
-            reports or as the bytes it decodes to.
+        :param sat: The lock's SAT macaroon from local pairing or the cloud,
+            as a hex string or decoded bytes.
         :type sat: str or bytes
         :param cat: The lock's Cloud Access Token, in the same form. Ignored
             when the lock asks for a freshly minted one.
@@ -221,8 +221,9 @@ class Session:
         read, goes through :meth:`read_lock_state` instead.
 
         :param record: The plaintext CBOR record to send.
-        :param request_id: Expected echoed ID when matching an ownership reply.
         :type record: bytes
+        :param request_id: Expected echoed ID when matching an ownership reply.
+        :type request_id: int or None
         :raise pyschlage.exceptions.BleSessionError: When the session is not
             open.
         :raise pyschlage.exceptions.UWeaveError: When the lock reports a

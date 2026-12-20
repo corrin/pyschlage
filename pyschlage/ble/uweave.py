@@ -4,10 +4,8 @@ A record is a CBOR map with small integer keys: the API being called, the
 method within it, and either params or a result. A failure carries an error
 map instead of a result.
 
-Only the calls ``PROTOCOL.md`` documents precisely are built here. Where it
-records a call's existence but not its params -- the lock-state read, most of
-the commissioning and firmware operations -- there is no builder, since one
-would be a guess.
+The record formats are described in ``PROTOCOL.md``. Pairing and ownership
+requests are built in :mod:`pyschlage.ble.commissioning`.
 """
 
 from __future__ import annotations
@@ -74,11 +72,7 @@ class AuthMode(IntEnum):
     """Where the tokens that authorize a session came from."""
 
     PAIRING = 1
-    """The lock itself, which issued them when it was paired locally.
-
-    This has not been run from here. It is what schlage-uweave sends to a
-    BE459.
-    """
+    """Tokens issued by the lock during local pairing, as on the Sense BE479."""
 
     TOKEN = 2
     """The cloud service."""
@@ -304,8 +298,9 @@ def decode_response(record: bytes, *, request_id: int | None = None) -> Any:
     knows which it asked for.
 
     :param record: The CBOR response record.
-    :param request_id: Expected echoed request ID for commissioning.
     :type record: bytes
+    :param request_id: Expected echoed request ID for commissioning.
+    :type request_id: int or None
     :raise pyschlage.exceptions.UWeaveError: When the lock reports a failure.
     """
     response = cbor2.loads(record)
@@ -375,8 +370,7 @@ def authorize_cat(cat: bytes, mode: AuthMode = AuthMode.TOKEN) -> bytes:
     """
     params: dict[int, Any] = {_AUTH_KIND: int(mode)}
     if mode is AuthMode.TOKEN:
-        # The app sends this with a cloud token. schlage-uweave calls the key
-        # deprecated and leaves it out when it authorizes a paired lock.
+        # The app includes the role with cloud tokens. Local pairing omits it.
         params[_AUTH_ROLE] = _AUTH_ROLE_DEFAULT
     params[_AUTH_TOKEN] = cat
     return encode_request(API_AUTHORIZATION, METHOD_AUTHORIZE, params)

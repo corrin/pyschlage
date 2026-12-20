@@ -198,23 +198,23 @@ Bluetooth LE
 
 .. note::
 
-   Exercised against a BE489WB and a BE499WB2: discovery, the session
-   handshake, trait and settings reads, the lock-state read, and moving the
-   bolt in both directions. Three things are not covered. A lock asking for a
-   freshly minted Cloud Access Token has never been seen, so that branch has
-   run only as far as a lock refusing a token it did not ask for. Access codes
-   are deliberately not implemented over Bluetooth and stay the cloud
-   service's business. And a lock will not always grant a fresh connection
-   immediately after an authorized session, so a caller that reconnects at
-   once should expect to retry.
+   Discovery, session setup, reads, lock and unlock commands were tested
+   on a BE489WB and a BE499WB2. Local pairing, ownership confirmation and
+   a subsequent state read were tested on a Sense BE479.
 
-Locks speak Google's uWeave over Bluetooth LE: CBOR-encoded RPC records over
-two GATT characteristics, inside an AES-EAX session authorized by macaroons
-the cloud service issues. ``PROTOCOL.md`` in the repository documents what is
-known of the protocol.
+   No lock requested a freshly minted Cloud Access Token during testing.
+   The Bluetooth backend does not implement access codes or logs.
+   A lock may refuse a connection immediately after an authorized session.
+
+Schlage locks use Google's uWeave protocol over Bluetooth LE. Session
+credentials can be issued by the cloud service or obtained during local
+pairing. See ``PROTOCOL.md`` for the wire format.
 
 .. automodule:: pyschlage.ble
    :no-members:
+
+Cloud credentials
+~~~~~~~~~~~~~~~~~
 
 :func:`pyschlage.ble.find_lock` scans for a lock and
 :func:`pyschlage.ble.connect` connects to it, runs the session handshake and
@@ -235,30 +235,56 @@ lock's ``SAT`` and ``CAT`` tokens, which come from the cloud service as hex.
 Local pairing on a Sense BE479
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-:func:`pyschlage.ble.commission` takes a factory for fresh, started
-:class:`pyschlage.ble.GattChannel` contexts. No Schlage account is needed.
-Persist each :class:`pyschlage.ble.Pairing` privately and atomically, keyed
-by lock. Load the latest checkpoint before deciding whether to pair.
+An unpaired Sense BE479 can be commissioned with its six-digit programming
+code. No Schlage account is required. Pairing and ownership claim use
+separate connections, so a fresh channel must be opened on each call.
+
+In this example, ``device`` is a Bleak device or Bluetooth address.
+``load()`` and ``save(checkpoint)`` are async callbacks for that lock.
+Each checkpoint must be stored privately and atomically before ``save``
+returns. Only one setup operation may run per lock.
 
 .. code-block:: python
 
-    from pyschlage.ble import commission
+    from contextlib import asynccontextmanager
 
-    saved = await load()
-    if saved is None:
-        owner = await commission(connect, save, programming_code=code)
-    elif saved.stage == "ready":
-        owner = saved
-    elif saved.stage == "paired":
-        owner = await commission(connect, save, saved=saved)
-    else:
-        raise RuntimeError("Ownership change has an unknown outcome")
+    from bleak import BleakClient
+    from pyschlage.ble import AuthMode, GattChannel, Session, commission
 
-A ``paired`` checkpoint resumes at ownership claim. Use a ``ready`` checkpoint
-with ``Session.open(owner.sat, owner.cat, auth_mode=AuthMode.PAIRING)`` on a new
-session. A ``pairing`` or ``claiming`` checkpoint means that
-the previous operation may have reached the lock. The library will not
-repeat it. The programming code is never part of a checkpoint.
+    @asynccontextmanager
+    async def open_channel(device):
+        async with BleakClient(device) as client:
+            channel = GattChannel(client)
+            await channel.start()
+            yield channel
+
+    async def setup(device, load, save, programming_code=None):
+        def new_channel():
+            return open_channel(device)
+
+        saved = await load()
+        if saved is None:
+            return await commission(new_channel, save, programming_code=programming_code)
+        if saved.stage == "paired":
+            return await commission(new_channel, save, saved=saved)
+        if saved.stage == "ready":
+            return saved
+        raise RuntimeError("Check ownership before repeating setup")
+
+    async def read_state(device, owner):
+        async with open_channel(device) as channel:
+            session = Session(channel)
+            await session.open(owner.sat, owner.cat, auth_mode=AuthMode.PAIRING)
+            return await session.read_lock_state()
+
+The programming code is required only for the first call. A ``paired``
+checkpoint allows the ownership claim to be resumed. A ``ready`` checkpoint
+contains the credentials needed by ``read_state``.
+
+If the lock reports an error, its code is available on ``UWeaveError.code``.
+After an error or timeout, reload the checkpoint. A ``pairing`` or ``claiming``
+checkpoint means that the result of the write was not saved. Neither
+operation can safely be repeated on that evidence alone.
 
 .. autofunction:: pyschlage.ble.commission
 
