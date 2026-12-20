@@ -134,6 +134,18 @@ async def _finish(change: Coroutine[Any, Any, Pairing]) -> Pairing:
     return result
 
 
+def _validate_challenge(identifier: object, peer: object) -> tuple[int, bytes]:
+    """BE479 locks can send signed 32-bit IDs. Echo the exact integer received."""
+    if (
+        type(identifier) is not int
+        or not -(1 << 31) <= identifier <= 0xFFFFFFFF
+        or not isinstance(peer, bytes)
+        or len(peer) != 56
+    ):
+        raise BleSessionError("invalid pairing challenge")
+    return identifier, peer
+
+
 async def _pair(channel: RecordChannel, code: str, save: _Save) -> Pairing:
     await channel.write_connection_request(
         struct.pack(">HHHB", 1, 1, framing.PACKET_SIZE, 0)
@@ -141,14 +153,7 @@ async def _pair(channel: RecordChannel, code: str, save: _Save) -> Pairing:
     if await channel.read() != struct.pack(">HH", 1, framing.PACKET_SIZE):
         raise BleSessionError("unexpected pairing connection response")
     start = await _request(channel, 2, 1, {0: 1, 1: 0})
-    identifier, peer = start.get(0), start.get(1)
-    if (
-        type(identifier) is not int
-        or not 0 <= identifier <= 0xFFFFFFFF
-        or not isinstance(peer, bytes)
-        or len(peer) != 56
-    ):
-        raise BleSessionError("invalid pairing challenge")
+    identifier, peer = _validate_challenge(start.get(0), start.get(1))
     params, key = _confirmation(peer, code, identifier)
     await save(Pairing("pairing"))
     return await _finish(_confirm(channel, params, key, save))

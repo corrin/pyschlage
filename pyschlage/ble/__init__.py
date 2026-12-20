@@ -15,8 +15,9 @@ writing a setting and putting it back.
 
 Minting a fresh CAT has not been tested on hardware,
 because both locks left the flag asking for one clear on every attempt.
-Access codes and logs are not implemented. Account-free commissioning of a
-Sense BE479 has yet to be verified on hardware.
+Account-free pairing, ownership confirmation and reconnection were tested
+on a Sense BE479 through an ESPHome Bluetooth proxy. Access codes and logs
+are not implemented.
 
 ``scripts/ble_probe.py`` in the repository walks the whole protocol a stage at
 a time against a real lock, and is read-only unless asked otherwise.

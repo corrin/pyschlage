@@ -117,3 +117,25 @@ async def test_corrupt_saved_credentials_stop_before_handshake() -> None:
 def test_invalid_peer_point_is_rejected(peer: bytes) -> None:
     with pytest.raises(BleSessionError, match="invalid pairing point"):
         commissioning._confirmation(peer, "123456", 1)
+
+
+@pytest.mark.parametrize(
+    "identifier", [-(1 << 31), -1, 0, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF]
+)
+def test_challenge_preserves_identifier(identifier: int) -> None:
+    peer = bytes(56)
+    assert commissioning._validate_challenge(identifier, peer) == (identifier, peer)
+
+
+@pytest.mark.parametrize(
+    "identifier", [-(1 << 31) - 1, 1 << 32, True, False, None, 1.0, "1"]
+)
+def test_invalid_challenge_identifier(identifier: object) -> None:
+    with pytest.raises(BleSessionError, match="invalid pairing challenge"):
+        commissioning._validate_challenge(identifier, bytes(56))
+
+
+@pytest.mark.parametrize("peer", [None, "x" * 56, bytes(55), bytes(57)])
+def test_invalid_challenge_peer(peer: object) -> None:
+    with pytest.raises(BleSessionError, match="invalid pairing challenge"):
+        commissioning._validate_challenge(-1, peer)
