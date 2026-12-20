@@ -59,10 +59,16 @@ def _point(raw: bytes) -> ECC.EccPoint:
 def _confirmation(
     peer: bytes, code: str, identifier: int
 ) -> tuple[dict[int, Any], bytes]:
+    try:
+        point = _point(peer)
+    except ValueError as err:
+        raise BleSessionError("invalid pairing point") from err
+    if point.is_point_at_infinity():
+        raise BleSessionError("invalid pairing point")
     private = ECC.generate(curve="P-224")
     mask = int.from_bytes(sha256(code.encode("ascii")).digest()[:28], "big")
     public = private.pointQ + _point(_M) * mask
-    other = _point(peer) + (-(_point(_N) * mask))
+    other = point + (-(_point(_N) * mask))
     if public.is_point_at_infinity() or other.is_point_at_infinity():
         raise BleSessionError("invalid pairing point")
     commitment = int(public.x).to_bytes(28, "big") + int(public.y).to_bytes(28, "big")

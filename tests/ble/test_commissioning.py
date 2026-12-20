@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, nullcontext
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from pyschlage.ble import Pairing, commission, commissioning
+from pyschlage.ble.session import RecordChannel
 from pyschlage.exceptions import BleSessionError
 
 
@@ -56,3 +59,61 @@ async def test_cancellation_waits_for_checkpoint() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert completed.is_set()
+
+
+async def test_checkpoint_result_and_storage_failure() -> None:
+    checkpoint = Pairing("pairing")
+
+    async def saved() -> Pairing:
+        return checkpoint
+
+    async def failed() -> Pairing:
+        raise OSError("checkpoint not persisted")
+
+    assert await commissioning._finish(saved()) is checkpoint
+    with pytest.raises(OSError, match="not persisted"):
+        await commissioning._finish(failed())
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_transport_loss_before_checkpoint(resume: bool) -> None:
+    """Exercise the real start or resume path with no incoming records."""
+    channel = AsyncMock(spec=RecordChannel)
+    channel.read.side_effect = TimeoutError
+    save = AsyncMock()
+    closed = False
+
+    @asynccontextmanager
+    async def connect() -> AsyncIterator[RecordChannel]:
+        nonlocal closed
+        try:
+            yield channel
+        finally:
+            closed = True
+
+    with pytest.raises(TimeoutError):
+        if resume:
+            await commission(connect, save, saved=Pairing("paired", sat="00", cat="00"))
+        else:
+            await commission(connect, save, programming_code="000001")
+    assert closed
+    channel.write_connection_request.assert_awaited_once()
+    channel.write.assert_not_awaited()
+    save.assert_not_awaited()
+
+
+async def test_corrupt_saved_credentials_stop_before_handshake() -> None:
+    channel = AsyncMock(spec=RecordChannel)
+    save = AsyncMock()
+    with pytest.raises(ValueError):
+        await commission(
+            lambda: nullcontext(channel), save, saved=Pairing("paired", sat="invalid")
+        )
+    channel.write_connection_request.assert_not_awaited()
+    save.assert_not_awaited()
+
+
+@pytest.mark.parametrize("peer", [bytes(56), bytes([255]) * 56])
+def test_invalid_peer_point_is_rejected(peer: bytes) -> None:
+    with pytest.raises(BleSessionError, match="invalid pairing point"):
+        commissioning._confirmation(peer, "123456", 1)
