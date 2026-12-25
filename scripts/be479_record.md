@@ -8,6 +8,43 @@ the same local owner credentials used during capture.
 Install the development dependencies with `uv sync --locked --extra ble --group dev`.
 Windows file protection also requires `uv pip install pywin32`.
 
+## Reconnect after a battery change
+
+Start with an already paired BE479. Keep the door open and keep the physical
+key available. Use the same firmware, client revision, adapter and saved owner
+throughout a trial. Give one client exclusive use of the adapter. Restore
+normal polling after the trial and check that the integration reads the lock.
+
+1. Record two independent connections while the lock has power. Verify both
+   state reads against the bolt. This controls for ordinary disconnects.
+2. Record a normal battery replacement and a prolonged loss of power as
+   separate trials. For a flat battery incident, note how long the lock was
+   without power and whether a baseline recording exists. Do not intentionally
+   drain batteries. Record the battery type and duration separately.
+3. Reconnect with the original owner after power returns. Record the first
+   attempt and a new connection after the lock has finished starting up.
+   Use a different private path each time. Preserve failed captures too.
+4. Check the physical bolt position against each reading. An unknown position
+   is inconclusive. Verify a second position by moving the thumbturn manually.
+   Do not reset, pair again or change saved credentials during the trial.
+
+Run this offline on each recording. It needs no owner input.
+
+```sh
+python -m scripts.be479_record summary "$CANDIDATE"
+```
+
+Share only the summary, model, firmware, client revision, transport, power
+interval, time since power returned and whether the position matched.
+Keep the traces and owner private. The summary reports whether a state read
+completed and whether the lock requested a fresh Cloud Access Token (CAT).
+Version 1 has no flag. A missing reply leaves the request unknown.
+A request alone does not establish why a connection failed.
+
+A passing trial needs fresh, accurate state reads with the original owner
+after power returns and on the next connection. Report any manual recovery
+separately. Offline replay checks a recording but cannot establish recovery.
+
 ## Offline replay
 
 Run the following in a dedicated process with the decoded recording and

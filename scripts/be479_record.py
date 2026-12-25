@@ -19,7 +19,7 @@ from bleak import BleakClient
 
 from pyschlage.ble import AuthMode, GattChannel, Session, uweave
 from pyschlage.ble.crypto import RANDOM_LEN
-from pyschlage.ble.session import RecordChannel
+from pyschlage.ble.session import RecordChannel, parse_connection_response
 
 
 class Recorder:
@@ -196,6 +196,28 @@ async def replay(trace: dict[str, Any], owner: dict[str, Any]) -> dict[int, Any]
     return report
 
 
+def summary(trace: dict[str, Any]) -> dict[str, str]:
+    """Describe a reconnect without disclosing packets, identifiers or bolt state."""
+    if trace.get("model") != "BE479" or trace.get("action") != "record":
+        raise ValueError("need a BE479 reconnect recording")
+    (events,) = trace["sessions"]
+    outcome = "incomplete"
+    if trace.get("complete") is True and type(trace.get("state")) is int:
+        outcome = "state read"
+    result = {"outcome": outcome, "fresh_cat": "unknown"}
+    if len(events) >= 2 and [e["op"] for e in events[:2]] == ["hello", "read"]:
+        reply = bytes.fromhex(events[1]["data"])
+        flag, _ = parse_connection_response(reply)
+        result["fresh_cat"] = (
+            "no flag"
+            if reply[:2] == b"\x00\x01"
+            else "requested"
+            if flag
+            else "not requested"
+        )
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -204,7 +226,14 @@ def main() -> None:
     record.add_argument("--firmware", required=True)
     record.add_argument("trace", type=Path)
     actions.add_parser("replay").add_argument("trace", type=Path)
+    actions.add_parser("summary").add_argument("trace", type=Path)
     args = parser.parse_args()
+    if args.action == "summary":
+        try:
+            print(json.dumps(summary(load_trace(args.trace))))
+        except Exception as error:  # noqa: BLE001 - keep trace contents private
+            raise SystemExit(f"summary failed ({type(error).__name__})") from None
+        return
     if sys.stdin.isatty():
         parser.error("supply the owner via a private pipe")
     try:

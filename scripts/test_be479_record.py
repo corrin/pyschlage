@@ -82,3 +82,31 @@ def test_private_file(tmp_path: Path) -> None:
         path.chmod(0o644)
         with pytest.raises(PermissionError):
             tool.load_trace(path)
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("00010014", "no flag"),
+        ("0002001400", "not requested"),
+        ("0002001401", "requested"),
+        ("", "unknown"),
+    ],
+)
+@pytest.mark.parametrize("complete", [True, False])
+def test_summary(header: str, expected: str, complete: bool) -> None:
+    events = [{"op": "hello", "data": "private"}]
+    if header:
+        events.append({"op": "read", "data": header + "aa" * 12})
+    trace = {
+        "model": "BE479",
+        "action": "record",
+        "sessions": [events],
+        "complete": complete,
+        "state": 0 if complete else None,
+        "error_detail": "private",
+    }
+    assert tool.summary(trace) == {
+        "outcome": "state read" if complete else "incomplete",
+        "fresh_cat": expected,
+    }
