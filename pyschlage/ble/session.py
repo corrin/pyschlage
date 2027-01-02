@@ -163,11 +163,19 @@ class Session:
         self._mint_cat = mint_cat
         self._cipher: crypto.RecordCipher | None = None
         self._turn = asyncio.Lock()
+        # The lock has one read position for its access codes. Hold this during
+        # a full read, so that two readers do not each get only some codes.
+        self._access_code_turn = asyncio.Lock()
 
     @property
     def is_open(self) -> bool:
         """Whether the session has been established."""
         return self._cipher is not None
+
+    @property
+    def records_left(self) -> int:
+        """How many more records this session can send. 0 if it is not open."""
+        return self._cipher.records_left if self._cipher is not None else 0
 
     async def open(
         self,
@@ -205,9 +213,10 @@ class Session:
         """Runs the handshake and returns the cipher of the session it opened."""
         sat_bytes = crypto.decode_token(sat)
         cat_bytes = crypto.decode_token(cat)
-        # Decode the SAT here only to find a missing or bad SAT before we
-        # send anything to the lock.
+        # Check both tokens before sending anything to the lock.
         crypto.Macaroon.decode(sat_bytes)
+        if not cat_bytes:
+            raise BleSessionError("CAT is empty")
 
         client_random = secrets.token_bytes(crypto.RANDOM_LEN)
         await self._channel.write_connection_request(
@@ -230,6 +239,8 @@ class Session:
             cat_bytes = crypto.decode_token(
                 await self._mint_cat((bytes([flag]) + server_random).hex())
             )
+            if not cat_bytes:
+                raise BleSessionError("minted CAT is empty")
 
         session_key, session_id = crypto.derive_session(
             client_random, server_random, sat_tag
