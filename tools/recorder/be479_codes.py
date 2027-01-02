@@ -18,7 +18,7 @@ from pyschlage.aio import NewAccessCode
 from pyschlage.ble import Session, crypto, uweave
 from pyschlage.ble.session import parse_connection_response
 from pyschlage.code import DaysOfWeek, MultiRecurringSchedule, RecurringSchedule
-from pyschlage.exceptions import BleSessionError
+from pyschlage.exceptions import BleSessionError, UWeaveError
 
 TEST_NAME = "lcm-test"
 TWO_WINDOWS = MultiRecurringSchedule(
@@ -116,6 +116,80 @@ async def try_edges(session, digits):
     return result
 
 
+async def exercise_empty(ble, lock, digits):
+    """Lists the codes of a lock that has none, then adds and deletes the first."""
+    result = {}
+    try:
+        result["codes"] = len(await ble.get_access_codes(lock))
+        code = NewAccessCode(TEST_NAME, digits, disabled=True)
+        added = await ble.add_access_code(lock, code)
+        result["first code"] = True
+        await ble.delete_access_code(added)
+        result["codes after"] = len(await ble.get_access_codes(lock))
+    except (BleSessionError, UWeaveError) as ex:
+        result["error"] = str(ex)
+    return result
+
+
+async def read_records(session):
+    """Reads each code as the lock stores it, so that it can be put back exactly."""
+    await session.call(uweave.select_access_codes())
+    records = []
+    more = True
+    while more:
+        try:
+            reply = await session.call(uweave.read_access_code())
+        except UWeaveError:
+            if records:
+                raise
+            return []
+        if not isinstance(reply, dict) or uweave.CODE_ID not in reply:
+            if records:
+                raise RuntimeError("the lock stopped in the middle of its codes")
+            return []
+        more = reply.pop(uweave.CODE_MORE, 0)
+        records.append(reply)
+    return records
+
+
+async def delete_records(session, records):
+    """Deletes each of the codes. `restore` puts them back."""
+    for record in records:
+        await session.call(uweave.delete_access_code(record[uweave.CODE_VALUE]))
+
+
+async def restore(new_session, records, attempts=10, wait=5):
+    """Puts codes back exactly as `read_records` returned them, and checks them.
+
+    `new_session` returns an async context manager that connects and signs in.
+    Each attempt adds only what the lock does not have, so this can run again
+    after a failure.
+    """
+
+    def in_order(items):
+        return sorted(items, key=lambda record: record[uweave.CODE_ID])
+
+    for attempt in range(1, attempts + 1):
+        try:
+            async with new_session() as session:
+                present = await read_records(session)
+                for record in present:
+                    if record[uweave.CODE_NAME].startswith(TEST_NAME):
+                        await delete_records(session, [record])
+                ids = {record[uweave.CODE_ID] for record in present}
+                for record in records:
+                    if record[uweave.CODE_ID] not in ids:
+                        await session.call(uweave.add_access_code(record))
+                if in_order(await read_records(session)) == in_order(records):
+                    return
+                problem = "the codes on the lock differ from the saved ones"
+        except Exception as ex:  # noqa: BLE001 - any failure is worth another try
+            problem = type(ex).__name__
+        print(f"restore attempt {attempt} failed: {problem}")
+        await asyncio.sleep(wait)
+    raise RuntimeError("the codes are not restored; run the restore again")
+
+
 def decrypt(events, sat):
     """Returns the (request, reply) pairs of a recording, without the sign-in."""
     data = [bytes.fromhex(event["data"]) for event in events]
@@ -182,11 +256,11 @@ def scrub(pairs):
         ):
             if params[1] in (0, 1):
                 request = request | {uweave.PARAMS: params | {2: record(params[2])}}
-            if params[1] == 5:
-                result = reply[uweave.RESULT]
+            result = reply.get(uweave.RESULT)
+            stored = result.get(uweave.RESULT) if isinstance(result, dict) else None
+            if params[1] == 5 and isinstance(stored, dict):
                 reply = reply | {
-                    uweave.RESULT: result
-                    | {uweave.RESULT: record(result[uweave.RESULT])}
+                    uweave.RESULT: result | {uweave.RESULT: record(stored)}
                 }
         clean.append((request, reply))
     return clean, made_up

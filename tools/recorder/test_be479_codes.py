@@ -1,6 +1,7 @@
 """Replays the real lock's PIN calls, and checks the recorder with a fake lock."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 import uuid
@@ -9,8 +10,12 @@ from be479_codes import (
     TEST_NAME,
     TranscriptSession,
     decrypt,
+    delete_records,
     exercise,
+    exercise_empty,
     load,
+    read_records,
+    restore,
     scrub,
     transcript,
     try_edges,
@@ -20,6 +25,7 @@ import pytest
 
 from pyschlage.aio import Lock
 from pyschlage.ble import BleBackend, Session, uweave
+from pyschlage.exceptions import BleSessionError
 from tests.ble.test_access_codes import FakeSense, stored
 from tests.ble.test_session import CAT, sat
 
@@ -42,8 +48,8 @@ class FakeDoor(FakeSense):
         return await super().read()
 
 
-async def replay(calls):
-    """Runs the exercise on a transcript and returns its result."""
+async def replay(calls, scenario=exercise):
+    """Runs the scenario on a transcript and returns its result."""
     adds = [
         q[16][2]
         for q, _ in calls
@@ -52,7 +58,7 @@ async def replay(calls):
     ids = [uuid.UUID(bytes=record[uweave.CODE_ID]) for record in adds]
     session = TranscriptSession(calls)
     with patch("pyschlage.ble._access_codes.uuid.uuid4", side_effect=ids):
-        result = await exercise(
+        result = await scenario(
             BleBackend(session, USER_ID), LOCK, f"{adds[0][uweave.CODE_VALUE]:04d}"
         )
     assert not session.calls, "the real lock got more requests"
@@ -88,7 +94,8 @@ async def test_record_scrub_and_replay():
 @pytest.mark.parametrize("path", TRANSCRIPTS, ids=lambda path: path.stem)
 async def test_the_library_still_works_with_the_real_lock(path):
     recorded = load(path)
-    assert await replay(recorded["calls"]) == recorded["result"]
+    scenario = exercise_empty if path.stem == "no-access-codes" else exercise
+    assert await replay(recorded["calls"], scenario) == recorded["result"]
 
 
 @pytest.mark.parametrize("path", TRANSCRIPTS, ids=lambda path: path.stem)
@@ -103,7 +110,7 @@ def test_a_transcript_has_only_made_up_codes(path):
             if request[16][1] == 5
             else []
         )
-        for record in records:
+        for record in filter(lambda record: 0 in record or 2 in record, records):
             assert record.get(1, TEST_NAME) == TEST_NAME or record[1].startswith(
                 "Person "
             )
@@ -118,3 +125,84 @@ async def test_edges_leave_nothing_behind():
     result = await try_edges(session, "9753")
     assert set(result.values()) == {"unchanged"}
     assert door.records == [stored(77, "Private Name", 4271)]
+
+
+PRIVATE = [stored(n, f"Private {n}", 4000 + n, _5=n % 2) for n in range(1, 11)]
+
+
+class DroppingDoor(FakeDoor):
+    """A fake BE479 whose connection drops after each count of writes in `drops`.
+
+    If `late`, the lock still does what the last write asked.
+    """
+
+    def __init__(self, *records, drops=(), late=False):
+        super().__init__(*records)
+        self.drops = list(drops)
+        self.late = late
+        self.count = 0
+
+    async def write(self, record):
+        self.count += 1
+        if self.drops and self.count > self.drops[0]:
+            self.drops.pop(0)
+            self.count = 0
+            if self.late:
+                await super().write(record)
+            raise BleSessionError("dropped")
+        await super().write(record)
+
+
+def sessions_on(door):
+    @asynccontextmanager
+    async def new_session():
+        # A new connection starts a new key and new counters on a real lock.
+        fresh = DroppingDoor(drops=door.drops, late=door.late)
+        fresh.records = door.records
+        session = Session(fresh)
+        try:
+            await session.open(sat(), CAT)
+            yield session
+        finally:
+            door.records, door.drops = fresh.records, fresh.drops
+
+    return new_session
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("drops", [[], [4], [7, 3, 15], [1, 1, 20, 9]])
+async def test_restores_all_codes_after_dropped_connections(drops, late):
+    door = DroppingDoor(*PRIVATE, late=late)
+    new_session = sessions_on(door)
+    async with new_session() as session:
+        saved = await read_records(session)
+    assert saved == PRIVATE
+    door.drops = list(drops)
+    try:
+        async with new_session() as session:
+            await delete_records(session, saved)
+    except BleSessionError:
+        pass
+    await restore(new_session, saved, wait=0)
+    assert sorted(door.records, key=lambda r: r[0]) == PRIVATE
+    assert not door.drops
+
+
+async def test_restore_removes_a_throwaway_and_reports_a_difference():
+    door = DroppingDoor(PRIVATE[0], stored(99, TEST_NAME, 9753))
+    await restore(sessions_on(door), PRIVATE, wait=0)
+    assert door.records == PRIVATE
+    door.records[0] = door.records[0] | {2: 1234}
+    with pytest.raises(RuntimeError, match="not restored"):
+        await restore(sessions_on(door), PRIVATE, attempts=2, wait=0)
+
+
+async def test_records_a_lock_with_no_codes():
+    door = FakeDoor()
+    events = []
+    session = Session(Recorder(door, events))
+    await session.open(sat(), CAT)
+    result = await exercise_empty(BleBackend(session, USER_ID), LOCK, "9753")
+    assert result == {"codes": 0, "first code": True, "codes after": 0}
+    calls, _ = scrub(decrypt(events, sat()))
+    assert await replay(calls, exercise_empty) == result
