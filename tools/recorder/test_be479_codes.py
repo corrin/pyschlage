@@ -106,7 +106,7 @@ def test_a_transcript_has_only_made_up_codes(path):
         records = (
             [request[16].get(2)]
             if request[16][1] in (0, 1)
-            else [reply[17][17]]
+            else [reply[17].get(17, {})]
             if request[16][1] == 5
             else []
         )
