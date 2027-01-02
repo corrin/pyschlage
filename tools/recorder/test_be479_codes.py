@@ -8,14 +8,17 @@ import uuid
 
 from be479_codes import (
     TEST_NAME,
+    USER_ID,
     TranscriptSession,
     decrypt,
     delete_records,
     exercise,
+    exercise_auto_lock,
     exercise_empty,
     load,
     read_records,
     restore,
+    restore_auto_lock,
     scrub,
     transcript,
     try_edges,
@@ -30,7 +33,6 @@ from tests.ble.test_access_codes import FakeSense, stored
 from tests.ble.test_session import CAT, sat
 
 LOCK = Lock("front-door")
-USER_ID = "00000000-0000-0000-0000-000000000000"
 TRANSCRIPTS = sorted((Path(__file__).parent / "transcripts").glob("*.json"))
 
 
@@ -94,6 +96,10 @@ async def test_record_scrub_and_replay():
 @pytest.mark.parametrize("path", TRANSCRIPTS, ids=lambda path: path.stem)
 async def test_the_library_still_works_with_the_real_lock(path):
     recorded = load(path)
+    if path.stem == "auto-lock":
+        result = await replay_auto_lock(recorded["calls"])
+        assert result == recorded["result"] | {"seconds": result["seconds"]}
+        return
     scenario = exercise_empty if path.stem == "no-access-codes" else exercise
     assert await replay(recorded["calls"], scenario) == recorded["result"]
 
@@ -206,3 +212,118 @@ async def test_records_a_lock_with_no_codes():
     assert result == {"codes": 0, "first code": True, "codes after": 0}
     calls, _ = scrub(decrypt(events, sat()))
     assert await replay(calls, exercise_empty) == result
+
+
+class AutoLockDoor(FakeSense):
+    """A fake BE479 with a bolt and an auto-lock timer, on a clock of its own."""
+
+    def __init__(self, *, cap=255, relocks=True):
+        super().__init__()
+        self.now = 0.0
+        self.cap = cap
+        self.relocks = relocks
+        self.settings = {3: 1, 5: 255, 9: 0, 11: 3, 13: 1}
+        self.unlocked_at = None
+
+    async def sleep(self, seconds):
+        self.now += seconds
+
+    @property
+    def bolt(self):
+        delay = self.settings[5]
+        armed = self.relocks and delay and self.unlocked_at is not None
+        if armed and self.now - self.unlocked_at >= delay:
+            self.unlocked_at = None
+        return int(self.unlocked_at is None)
+
+    def _result(self, params):
+        trait, attribute = params[0], params[1]
+        if trait == uweave.TRAIT_LOCK_CONFIG and attribute in self.settings:
+            return self.settings[attribute]
+        if trait == uweave.TRAIT_LOCK_CONFIG and attribute + 1 in self.settings:
+            self.settings[attribute + 1] = min(params[2][0], self.cap)
+            return {0: self.bolt}
+        if trait == uweave.TRAIT_LOCK_DATA and attribute == uweave.LOCK_STATE_WRITE:
+            self.unlocked_at = None if params[2][0] else self.now
+            return {0: self.bolt}
+        return super()._result(params)
+
+    def _peek(self, record):
+        plain = super()._peek(record)
+        if plain == uweave.read_lock_state():
+            report = {1: {0: {0: {1: {0: self.bolt}}}}}
+            self.replies_with_envelope({1: 6, 2: 3, 17: report})
+        return plain
+
+
+async def replay_auto_lock(calls):
+    """Runs the auto-lock sequence on a transcript, without waiting."""
+    session = TranscriptSession(calls)
+    door = AutoLockDoor()
+    result = await exercise_auto_lock(
+        BleBackend(session, USER_ID), LOCK, door.sleep, lambda: door.now
+    )
+    assert not session.calls, "the real lock got more requests"
+    return result
+
+
+async def auto_lock_on(door, events):
+    session = Session(Recorder(door, events))
+    await session.open(sat(), CAT)
+    return await exercise_auto_lock(
+        BleBackend(session, USER_ID), LOCK, door.sleep, lambda: door.now
+    )
+
+
+async def test_records_and_replays_auto_lock():
+    events = []
+    result = await auto_lock_on(AutoLockDoor(), events)
+    assert result == {
+        "settings": {
+            "beeper_enabled": 1,
+            "lock_and_leave_enabled": 1,
+            "auto_lock_time": 255,
+            "alarm_mode": 0,
+            "alarm_sensitivity": 3,
+        },
+        "stored": {"15": 15, "60": 60, "255": 255, "0": 0, "300": 255},
+        "relocked on time": {"15": True, "60": True, "255": True, "0": True},
+        "seconds": {"15": (14, 15), "60": (59, 60), "255": (254, 255), "0": None},
+    }
+    calls, _ = scrub(decrypt(events, sat()))
+    assert await replay_auto_lock(calls) == result
+
+
+async def test_a_bolt_that_never_relocks_fits_in_one_session():
+    result = await auto_lock_on(AutoLockDoor(relocks=False), [])
+    assert result["relocked on time"] == {
+        "15": False,
+        "60": False,
+        "255": False,
+        "0": True,
+    }
+
+
+async def test_stops_if_the_lock_does_not_keep_its_own_delay():
+    door = AutoLockDoor(cap=240)
+    with pytest.raises(RuntimeError, match="did not keep"):
+        await auto_lock_on(door, [])
+
+
+async def test_restores_auto_lock_after_a_dropped_connection():
+    door = AutoLockDoor()
+    door.settings[5] = 0
+    door.unlocked_at = 0.0
+    tries = []
+
+    @asynccontextmanager
+    async def new_session():
+        tries.append(1)
+        if len(tries) < 3:
+            raise BleSessionError("dropped")
+        session = Session(door)
+        await session.open(sat(), CAT)
+        yield session
+
+    await restore_auto_lock(new_session, 255, wait=0)
+    assert (door.settings[5], door.bolt, len(tries)) == (255, 1, 3)

@@ -1,6 +1,6 @@
-"""Records the PIN calls of a real BE479 and replays them without the lock.
+"""Records the calls of a real BE479 and replays them without the lock.
 
-`exercise` is the one sequence that both the door and the tests run. The door's
+Each `exercise` function is one sequence that both the door and the tests run. The door's
 encrypted recording stays private. `transcript` decrypts it offline and replaces
 every name, PIN and ID, so the result can be committed.
 """
@@ -9,18 +9,22 @@ import ast
 import asyncio
 import json
 from pathlib import Path
+import time
 import uuid
 
 import cbor2
 from Crypto.Cipher import AES
 
-from pyschlage.aio import NewAccessCode
-from pyschlage.ble import Session, crypto, uweave
+from pyschlage.aio import Lock, NewAccessCode, Setting
+from pyschlage.ble import BleBackend, Session, crypto, uweave
 from pyschlage.ble.session import parse_connection_response
 from pyschlage.code import DaysOfWeek, MultiRecurringSchedule, RecurringSchedule
 from pyschlage.exceptions import BleSessionError, UWeaveError
 
 TEST_NAME = "lcm-test"
+# The lock stores a user ID with each change. Any UUID works, but a replay must
+# send the one that was recorded.
+USER_ID = "7363686c-6167-652d-626c-652d686f6d65"
 TWO_WINDOWS = MultiRecurringSchedule(
     RecurringSchedule(DaysOfWeek(sun=False, sat=False), 8, 30, 17, 45),
     RecurringSchedule(
@@ -129,6 +133,90 @@ async def exercise_empty(ble, lock, digits):
     except (BleSessionError, UWeaveError) as ex:
         result["error"] = str(ex)
     return result
+
+
+async def time_relock(ble, lock, delay, sleep, clock):
+    """Unlocks the bolt and returns when it relocked, as the seconds (after, by).
+
+    Returns None if it is still unlocked 30 seconds late. With a delay of 0, it
+    returns None after 300 seconds.
+    """
+    # Lock first, because an unlock of an unlocked bolt may not start the timer.
+    await ble.set_locked(lock, True)
+    await sleep(3)
+    await ble.set_locked(lock, False)
+    start = clock()
+    # A session can send only 255 records, so read often only near the delay.
+    near = max(delay - 6, 1) if delay else 301
+    polls = [*range(15, near, 15), *(range(near, delay + 31) if delay else ())]
+    seen_unlocked = 0.0
+    for due in polls:
+        await sleep(max(0.0, due - (clock() - start)))
+        state = await ble.get_state(lock)
+        now = round(clock() - start, 1)
+        if state.is_locked:
+            return seen_unlocked, now
+        seen_unlocked = now
+    return None
+
+
+async def exercise_auto_lock(ble, lock, sleep=asyncio.sleep, clock=time.monotonic):
+    """Reads the settings, then sets auto-lock delays and times the bolt.
+
+    It leaves the delay changed and the bolt unlocked. `restore_auto_lock` puts
+    them right.
+    """
+
+    async def store(seconds):
+        await ble.set_setting(lock, Setting.AUTO_LOCK_TIME, seconds)
+        return (await ble.get_setting(lock, Setting.AUTO_LOCK_TIME)).auto_lock_time
+
+    result = {"settings": {}, "stored": {}, "relocked on time": {}, "seconds": {}}
+    for setting in Setting:
+        try:
+            read = await ble.get_setting(lock, setting)
+            result["settings"][setting.value] = int(getattr(read, setting.value))
+        except (BleSessionError, UWeaveError) as ex:
+            result["settings"][setting.value] = str(ex)
+    start = result["settings"][Setting.AUTO_LOCK_TIME.value]
+    if not isinstance(start, int) or await store(start) != start:
+        raise RuntimeError("the lock did not keep its own auto-lock delay")
+    for delay in (15, 60, 255, 0):
+        label = str(delay)
+        result["stored"][label] = await store(delay)
+        seconds = await time_relock(ble, lock, delay, sleep, clock)
+        result["seconds"][label] = seconds
+        result["relocked on time"][label] = (
+            seconds is None
+            if delay == 0
+            else seconds is not None and abs(seconds[1] - delay) <= 5
+        )
+    try:
+        result["stored"]["300"] = await store(300)
+    except UWeaveError as ex:
+        result["stored"]["300"] = str(ex)
+    return result
+
+
+async def restore_auto_lock(new_session, seconds, attempts=10, wait=5):
+    """Stores the auto-lock delay, locks the bolt, and checks both."""
+    for attempt in range(1, attempts + 1):
+        try:
+            async with new_session() as session:
+                ble, lock = BleBackend(session, USER_ID), Lock("")
+                await ble.set_setting(lock, Setting.AUTO_LOCK_TIME, seconds)
+                await ble.set_locked(lock, True)
+                await asyncio.sleep(min(wait, 3))
+                read = await ble.get_setting(lock, Setting.AUTO_LOCK_TIME)
+                locked = (await ble.get_state(lock)).is_locked
+                if read.auto_lock_time == seconds and locked:
+                    return
+                problem = f"delay {read.auto_lock_time}, locked {locked}"
+        except Exception as ex:  # noqa: BLE001 - any failure is worth another try
+            problem = type(ex).__name__
+        print(f"auto-lock restore attempt {attempt} failed: {problem}")
+        await asyncio.sleep(wait)
+    raise RuntimeError("auto-lock is not restored; run the restore again")
 
 
 async def read_records(session):
