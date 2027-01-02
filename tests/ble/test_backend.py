@@ -503,6 +503,46 @@ class TestBleBackend:
         # requested value.
         assert getattr(got, field) == want
 
+    @pytest.mark.parametrize(
+        ("setting", "value", "attribute", "field", "want"),
+        [
+            (Setting.BEEPER_ENABLED, 0, 3, "beeper_enabled", False),
+            (Setting.LOCK_AND_LEAVE_ENABLED, 1, 13, "lock_and_leave_enabled", True),
+            (Setting.AUTO_LOCK_TIME, 255, 5, "auto_lock_time", 255),
+            (Setting.AUTO_LOCK_TIME, 0, 5, "auto_lock_time", 0),
+            (Setting.ALARM_SELECTION, 3, 9, "alarm_mode", AlarmMode.FORCED_ENTRY),
+            (Setting.ALARM_SENSITIVITY, 2, 11, "alarm_sensitivity", 2),
+        ],
+    )
+    async def test_get_setting(
+        self,
+        wifi_lock_snapshot: Lock,
+        setting: Setting,
+        value: int,
+        attribute: int,
+        field: str,
+        want: Any,
+    ) -> None:
+        ble, lock = await self.opened()
+        lock.replies_with(value)
+        got = await ble.get_setting(wifi_lock_snapshot, setting)
+        assert cbor2.loads(lock.plaintexts[1]) == {
+            1: uweave.API_TRAIT,
+            2: uweave.METHOD_2,
+            16: {0: uweave.TRAIT_LOCK_CONFIG, 1: attribute},
+        }
+        assert got == replace(wifi_lock_snapshot, **{field: want})
+
+    @pytest.mark.parametrize("value", [None, True, -1, "15", 15.0, {}])
+    async def test_get_setting_refuses_a_value_that_is_not_a_setting(
+        self, wifi_lock_snapshot: Lock, value: Any
+    ) -> None:
+        # A bad reply must not look like 0, which means that auto-lock is off.
+        ble, lock = await self.opened()
+        lock.replies_with(value)
+        with pytest.raises(BleSessionError, match="auto_lock_time"):
+            await ble.get_setting(wifi_lock_snapshot, Setting.AUTO_LOCK_TIME)
+
     async def test_get_state_refreshes_from_the_lock(
         self, wifi_lock_snapshot: Lock
     ) -> None:

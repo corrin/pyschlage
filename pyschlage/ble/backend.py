@@ -51,14 +51,14 @@ _READ_TIMEOUT = 30.0
 # cannot give a disconnect callback when the client is made.
 _LINK_CHECK_INTERVAL = 0.25
 
-# For each setting: the attribute of the lock config trait that it is written
-# to, and the type of the related field on a snapshot.
-_BLE_ATTRIBUTES: dict[Setting, tuple[int, Callable[[int], Any]]] = {
-    Setting.BEEPER_ENABLED: (uweave.BEEPER_ENABLED[1], bool),
-    Setting.LOCK_AND_LEAVE_ENABLED: (uweave.LOCK_AND_LEAVE_ENABLED[1], bool),
-    Setting.AUTO_LOCK_TIME: (uweave.AUTO_LOCK_TIME[1], int),
-    Setting.ALARM_SELECTION: (uweave.ALARM_SELECTION[1], AlarmMode),
-    Setting.ALARM_SENSITIVITY: (uweave.ALARM_SENSITIVITY[1], int),
+# For each setting: its (read, write) attributes in the lock config trait, and
+# the type of the related field on a snapshot.
+_BLE_ATTRIBUTES: dict[Setting, tuple[tuple[int, int], Callable[[int], Any]]] = {
+    Setting.BEEPER_ENABLED: (uweave.BEEPER_ENABLED, bool),
+    Setting.LOCK_AND_LEAVE_ENABLED: (uweave.LOCK_AND_LEAVE_ENABLED, bool),
+    Setting.AUTO_LOCK_TIME: (uweave.AUTO_LOCK_TIME, int),
+    Setting.ALARM_SELECTION: (uweave.ALARM_SELECTION, AlarmMode),
+    Setting.ALARM_SENSITIVITY: (uweave.ALARM_SENSITIVITY, int),
 }
 
 
@@ -321,11 +321,35 @@ class BleBackend:
         """
         return merge_lock_state(lock, await self._session.read_lock_state())
 
+    async def get_setting(self, lock: Lock, setting: Setting) -> Lock:
+        """Reads one of the lock's settings over Bluetooth.
+
+        :meth:`get_state` does not read settings. Only the field of this
+        setting changes in the snapshot.
+
+        :param lock: The snapshot to refresh.
+        :type lock: pyschlage.aio.Lock
+        :param setting: Which setting to read.
+        :type setting: pyschlage.aio.Setting
+        :rtype: pyschlage.aio.Lock
+        :raise pyschlage.exceptions.BleSessionError: When the session is not
+            open, or the lock sends a value that is not a setting.
+        :raise pyschlage.exceptions.UWeaveError: When the lock reports a failure.
+        """
+        (attribute, _), field_type = _BLE_ATTRIBUTES[setting]
+        value = await self._session.read_trait(
+            uweave.TRAIT_LOCK_CONFIG, attribute, uweave.METHOD_2
+        )
+        if type(value) is not int or value < 0:
+            raise BleSessionError(f"the lock sent {value!r} for {setting.value}")
+        return replace(lock, **{setting.value: field_type(value)})
+
     async def set_setting(self, lock: Lock, setting: Setting, value: int) -> Lock:
         """Writes one of the lock's settings.
 
         The lock does not send back the setting. Thus, the returned snapshot
-        holds the value that you sent, not the value that the lock stored.
+        holds the value that you sent, not the value that the lock stored. To
+        read the stored value, use :meth:`get_setting`.
 
         :param lock: The lock to modify.
         :type lock: pyschlage.aio.Lock
@@ -337,7 +361,7 @@ class BleBackend:
         :raise pyschlage.exceptions.BleSessionError: When the session is not open.
         :raise pyschlage.exceptions.UWeaveError: When the lock reports a failure.
         """
-        attribute, field_type = _BLE_ATTRIBUTES[setting]
+        (_, attribute), field_type = _BLE_ATTRIBUTES[setting]
         # A bool is an int in Python, but CBOR encodes it as true or false.
         # The lock expects an integer.
         value = int(value)
